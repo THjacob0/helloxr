@@ -1,0 +1,160 @@
+#version 460
+#extension GL_EXT_ray_tracing : enable
+
+#define PI 3.1415926
+
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(binding = 0, set = 1) uniform CameraProperties {
+    mat4 viewInverse;
+    mat4 projInverse;
+    int vertexSize;
+    int frame;
+}
+cam;
+layout(binding = 1, set = 1, rgba8) uniform image2D image;
+
+struct RayPayload {
+    vec3 color;
+    vec3 emission;
+    float t;
+    vec3 normal;
+    float ior;
+};
+
+layout(location = 0) rayPayloadEXT RayPayload rayPayload;
+
+// layout(binding = 5, set = 0) uniform sampler2D texNoise;
+
+float fresnelSchlickFactor(float cosTheta) { return pow(1.0 - cosTheta, 5.0); }
+
+float calcF0(float n1, float n2) {
+    float a = (n2 - n1) / (n2 + n1);
+    return a * a;
+}
+
+// http://holger.dammertz.org/stuff/notes_HammersleyOnHemisphere.html
+// efficient VanDerCorpus calculation.
+float radicalInverse_VdC(uint bits) {
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return float(bits) * 2.3283064365386963e-10;  // / 0x100000000
+}
+
+vec2 hammersley2d(int i, int N) { return vec2(float(i) / float(N), radicalInverse_VdC(uint(i))); }
+
+float hash11(float n)  // in [0,1]
+{
+    return fract(sin(n * 13.) * 43758.5453);
+}
+
+vec2 hash12(float n)  // in [0,1]
+{
+    return vec2(hash11(n), hash11(n * 3. + 1.));
+}
+float hash31(vec3 p)  // replace this by something better
+{
+#if 0
+    p  = 13.0*fract( p*0.3183099 + .1);
+    return -1.0 + 2.0*fract( p.x*p.y*p.z*(p.x+p.y+p.z) );
+#else
+    float n = p.x + p.y * 57.0 + 113.0 * p.z;  //?????
+    return hash11(n);
+#endif
+}
+
+vec2 random2(int index, int count) {
+    // return hammersley2d(index, count);
+    return hash12(index);
+}
+
+vec3 hemisphereSamplingCosine(vec3 pos, out float pdf) {
+    // vec2 xi = random2(index, count);
+    // vec2 xi = vec2(hash31(pos), hash11(float(cam.frame) * 7. + 13.));
+    vec2 xi = vec2(hash31(pos) + hash11(float(cam.frame) * 0.7 + 1.3), hash11(float(cam.frame)));
+
+    float cosTheta = sqrt(xi.y);
+    float sinTheta = sqrt(1. - cosTheta * cosTheta);
+    float phi = 6.283185307179 * xi.x;
+    float sinPhi = sin(phi);
+    float cosPhi = cos(phi);
+    pdf = cosTheta / PI;
+    return vec3(sinTheta * cosPhi, sinTheta * sinPhi, cosTheta);
+}
+
+mat3 surfaceTBN(vec3 normal) {
+    vec3 up = abs(normal.y) > 0.999 ? normalize(vec3(0, 1, -1)) : vec3(0, 1, 0);
+    vec3 tangent = cross(up, normal);
+    vec3 bitangent = cross(normal, tangent);
+    mat3 TBN = mat3(tangent, bitangent, normal);
+    return TBN;
+}
+
+struct Ray {
+    vec3 o;
+    vec3 d;
+    float tmin;
+    float tmax;
+};
+
+void initRay(out Ray ray) {
+    ray.tmin = 0.001;
+    ray.tmax = 1e6;
+}
+
+void main() {
+    const vec2 pixelCenter = vec2(gl_LaunchIDEXT.xy) + vec2(0.5);
+    const vec2 inUV = pixelCenter / vec2(gl_LaunchSizeEXT.xy);
+    vec2 d = inUV * 2.0 - 1.0;
+    d.y = -d.y;
+
+    Ray ray;
+    initRay(ray);
+
+    vec4 origin = cam.viewInverse * vec4(0, 0, 0, 1);
+    vec4 target = cam.projInverse * vec4(d.x, d.y, 1, 1);
+    vec4 dir = cam.viewInverse * vec4(normalize(target.xyz), 0);
+    ray.o = origin.xyz;
+    ray.d = dir.xyz;
+
+    uint rayFlags = gl_RayFlagsOpaqueEXT;
+    uint cullMask = 0xff;
+
+    vec3 color = vec3(0.0);
+
+    vec3 throughput = vec3(1);
+
+#define MAX_BOUNCES 2
+
+    for (int i = 0; i < MAX_BOUNCES; i++) {
+        traceRayEXT(topLevelAS, rayFlags, cullMask, 0, 0, 0, ray.o, ray.tmin, ray.d, ray.tmax, 0);
+
+        vec3 pos = ray.o + rayPayload.t * ray.d;
+
+        color += throughput * rayPayload.emission;
+        throughput *= rayPayload.color;
+        if (rayPayload.t < 0) break;
+        // color = rayPayload.normal;
+
+        //diffuse lighting
+        mat3 TBN = surfaceTBN(rayPayload.normal);
+        float pdf0 = 0;
+        vec3 dir0 = hemisphereSamplingCosine(pos,pdf0);
+
+        // reflection
+        // vec3 R = reflect(ray.d, rayPayload.normal);
+        initRay(ray);
+        ray.o = pos;
+        ray.d = normalize(TBN * dir0);
+    }
+
+    if (cam.frame > 0) {
+        vec3 col0 = imageLoad(image, ivec2(gl_LaunchIDEXT.xy)).rgb;
+        color = (col0 * (cam.frame - 1) + color) / float(cam.frame);
+    }
+
+    imageStore(image, ivec2(gl_LaunchIDEXT.xy), vec4(color, 1.0));
+}
